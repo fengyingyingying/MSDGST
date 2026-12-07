@@ -32,7 +32,7 @@ Example for PEMS04 (307 nodes; adjust file paths to your dataset):
 python train.py --data data/PEMS04/PEMS04.npz \
     --adj data/PEMS04/adj_PEMS04.npy \
     --dist data/PEMS04/distance.csv \
-    --model B --num_nodes 307 \
+    --model B --num_nodes 2405 \
     --in_len 12 --horizon 12 --pred_channels 0 2 \
     --batch 64 --lr 0.002 --epochs 120 \
     --save_dir runs/PEMS04
