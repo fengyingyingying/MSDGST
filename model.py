@@ -1,319 +1,678 @@
-import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import numpy as np
+import math
+from torch_geometric.nn import GATConv
+from torch_geometric.data import Data
+from torch_geometric.utils import dense_to_sparse
+
+device = torch.device("cuda:{}".format(0) if torch.cuda.is_available() else "cpu")
 
 
-# ----------------------------------------------------------------------
-# 扩散图卷积 (支持 (N,N) 静态 或 (B,N,N) 逐样本动态邻接)
-# ----------------------------------------------------------------------
-class DiffusionGraphConv(nn.Module):
-    def __init__(self, c_in, c_out, num_supports, K=2, use_adaptive=True):
-        super().__init__()
-        self.K = K
-        self.use_adaptive = use_adaptive
-        num_matrices = num_supports * (K + 1) + (K if use_adaptive else 0)
-        self.mlp = nn.Conv2d(c_in * num_matrices, c_out, kernel_size=(1, 1))
+class conv2d_(nn.Module):
+    def __init__(self, input_dims, output_dims, kernel_size, stride=(1, 1),
+                 padding='SAME', use_bias=True, activation=F.relu,
+                 bn_decay=None):
+        super(conv2d_, self).__init__()
+        self.activation = activation
+        if padding == 'SAME':
+            self.padding_size = math.ceil(kernel_size)
+        else:
+            self.padding_size = [0, 0]
 
-    @staticmethod
-    def _propagate(adp, x):
-        # adp: (N,N) 静态 或 (B,N,N) 逐样本;  x: (B,C,N,T) -> (B,C,N,T)
-        if adp.dim() == 2:
-            return torch.einsum('nm,bcmt->bcnt', adp, x)
-        return torch.einsum('bnm,bcmt->bcnt', adp, x)
+        self.conv = nn.Conv2d(input_dims, output_dims, kernel_size, stride=stride,
+                              padding=0, bias=use_bias)
+        self.batch_norm = nn.BatchNorm2d(output_dims, momentum=bn_decay)
+        torch.nn.init.xavier_uniform_(self.conv.weight)
 
-    def forward(self, x, supports, adp=None):
-        # x: (B, C, N, T)
-        out = []
-
-        # 静态邻接 (K 阶, 含 0 阶自身)
-        for support in supports:
-            xk = x
-            out.append(xk)                       # k=0
-            for _ in range(self.K):
-                xk = self._propagate(support, xk)
-                out.append(xk)
-
-        # 自适应邻接 (静态或逐样本动态)
-        if self.use_adaptive and adp is not None:
-            xk = x
-            for _ in range(self.K):
-                xk = self._propagate(adp, xk)
-                out.append(xk)
-
-        h = torch.cat(out, dim=1)
-        return self.mlp(h)
-
-
-# ----------------------------------------------------------------------
-# 亮点 1: 双自适应图 (静态 + 输入驱动动态) + 融合门
-# ----------------------------------------------------------------------
-class DualGraphAdj(nn.Module):
-    """
-    静态自适应图 (与 A 一致) + 输入驱动的动态自适应图, 由逐节点逐样本的融合门混合。
-
-    静态:  adp_s = softmax(relu(E1 E2^T), dim=1)             —— (N,N), 稳定拓扑
-    动态:  s   = tanh(mean_T(state_proj(x)))                 —— (B,N,dyn_dim), 逐节点状态
-           Q   = E1 + Wq(s),  K = E2 + Wk(s)                  —— (B,N,adp_dim)
-           adp_d = softmax(relu(Q K^T), dim=-1)           —— (B,N,N), 行随机
-    融合:  g   = sigmoid(gamma + MLP(s))                     —— (B,N) in (0,1)
-           adp = g·adp_d + (1-g)·adp_s                        —— (B,N,N)
-
-    残差式启动: Wq/Wk 与门 MLP 末层零初始化 => 训练初始 adp_d == adp_s, g = sigmoid(gamma),
-    即模型从 A 的行为起步, 再学习输入相关的修正与门控, 训练稳定、消融干净。
-    """
-    def __init__(self, num_nodes, in_channels, adp_dim=10, dyn_dim=10,
-                 use_dynamic=True, use_gate=True, gate_init_logit=0.0):
-        super().__init__()
-        self.num_nodes = num_nodes
-        self.use_dynamic = use_dynamic
-        self.use_gate = use_gate
-        self.adp_dim = adp_dim
-
-        # --- 静态自适应图 (与 A 完全一致) ---
-        self.node_emb1 = nn.Parameter(torch.randn(num_nodes, adp_dim) * 0.05)
-        self.node_emb2 = nn.Parameter(torch.randn(num_nodes, adp_dim) * 0.05)
-
-        # --- 动态图: 输入 -> 逐节点状态 -> 调制 node embedding ---
-        self.state_proj = nn.Conv2d(in_channels, dyn_dim, kernel_size=(1, 1))
-        self.Wq = nn.Linear(dyn_dim, adp_dim)
-        self.Wk = nn.Linear(dyn_dim, adp_dim)
-        # 零初始化 + 相同缩放/归一化 => 初始 adp_d == adp_s (残差式启动)
-        nn.init.zeros_(self.Wq.weight); nn.init.zeros_(self.Wq.bias)
-        nn.init.zeros_(self.Wk.weight); nn.init.zeros_(self.Wk.bias)
-
-        # --- 融合门: 逐节点逐样本, 输入驱动 ---
-        self.gate_mlp = nn.Sequential(
-            nn.Linear(dyn_dim, dyn_dim), nn.ReLU(inplace=True),
-            nn.Linear(dyn_dim, 1),
-        )
-        nn.init.zeros_(self.gate_mlp[-1].weight)
-        nn.init.zeros_(self.gate_mlp[-1].bias)
-        # gamma: 全局可学习门偏置 (train 脚本经 gamma_init 传入; 末层零初始化 => 初始门=sigmoid(gamma))
-        self.gamma = nn.Parameter(torch.tensor(float(gate_init_logit)))
+        if use_bias:
+            torch.nn.init.zeros_(self.conv.bias)
 
     def forward(self, x):
-        # x: (B, C, N, T)  —— start_conv 后的特征
-        adp_static = F.softmax(F.relu(self.node_emb1 @ self.node_emb2.t()), dim=1)  # (N,N)
-
-        if not self.use_dynamic:
-            return adp_static                                  # 退化为 A 的静态自适应图
-
-        # 逐节点状态: 沿时间维池化
-        s = self.state_proj(x).mean(dim=3)                    # (B, dyn_dim, N)
-        s = torch.tanh(s.permute(0, 2, 1))                    # (B, N, dyn_dim)
-
-        Q = self.node_emb1.unsqueeze(0) + self.Wq(s)          # (B, N, adp_dim)
-        K = self.node_emb2.unsqueeze(0) + self.Wk(s)          # (B, N, adp_dim)
-        # 两支共享相同 logit 尺度和行归一化方向；否则零初始化不等于相同邻接图。
-        logits = Q @ K.transpose(-1, -2)                    # (B, N, N)
-        adp_dyn = F.softmax(F.relu(logits), dim=-1)          # 按最后节点维行归一化
-
-        if not self.use_gate:
-            # 固定 0.5/0.5 混合 (仍有动态图, 但无输入门控) —— 消融 "门" 的贡献
-            return 0.5 * adp_dyn + 0.5 * adp_static.unsqueeze(0)
-
-        g = torch.sigmoid(self.gamma + self.gate_mlp(s).squeeze(-1))   # (B, N)
-        g = g[:, :, None]                                     # (B, N, 1) 广播到源节点维
-        return g * adp_dyn + (1.0 - g) * adp_static.unsqueeze(0)       # (B, N, N)
+        x = x.permute(0, 3, 2, 1)
+        x = F.pad(x, ([self.padding_size[1], self.padding_size[1],
+                       self.padding_size[0], self.padding_size[0]]))
+        x = self.conv(x)
+        x = self.batch_norm(x)
+        if self.activation is not None:
+            x = self.activation(x)
+        return x.permute(0, 3, 2, 1)
 
 
-# ----------------------------------------------------------------------
-# 时空层 (与 A 一致: 门控膨胀因果 TCN + 扩散图卷积 + 残差/skip)
-# v3 相对 v2: 移除了图卷积前的 ContextEntropyGain 乘性增益 (它位置错误、与 BN 冲突),
-#            门控职责上移到 DualGraphAdj 的图融合处。
-# ----------------------------------------------------------------------
-class STLayer(nn.Module):
-    def __init__(self, residual_channels, dilation_channels, skip_channels,
-                 num_supports, kernel_size=2, dilation=1, K=2,
-                 use_adaptive=True, dropout=0.3):
-        super().__init__()
-        self.filter_conv = nn.Conv2d(residual_channels, dilation_channels,
-                                     kernel_size=(1, kernel_size), dilation=(1, dilation))
-        self.gate_conv = nn.Conv2d(residual_channels, dilation_channels,
-                                   kernel_size=(1, kernel_size), dilation=(1, dilation))
-        self.gconv = DiffusionGraphConv(dilation_channels, residual_channels,
-                                        num_supports, K=K, use_adaptive=use_adaptive)
-        self.skip_conv = nn.Conv2d(dilation_channels, skip_channels, kernel_size=(1, 1))
-        self.bn = nn.BatchNorm2d(residual_channels)
-        self.dropout = nn.Dropout(dropout)
+class FC(nn.Module):
+    def __init__(self, input_dims, units, activations, bn_decay, use_bias=True):
+        super(FC, self).__init__()
+        if isinstance(units, int):
+            units = [units]
+            input_dims = [input_dims]
+            activations = [activations]
+        elif isinstance(units, tuple):
+            units = list(units)
+            input_dims = list(input_dims)
+            activations = list(activations)
+        assert type(units) == list
+        self.convs = nn.ModuleList([conv2d_(
+            input_dims=input_dim, output_dims=num_unit, kernel_size=[1, 1], stride=[1, 1],
+            padding='VALID', use_bias=use_bias, activation=activation,
+            bn_decay=bn_decay) for input_dim, num_unit, activation in
+            zip(input_dims, units, activations)])
 
-    def forward(self, x, supports, adp, skip):
+    def forward(self, x):
+        for conv in self.convs:
+            x = conv(x)
+        return x
+
+
+class FeedForward(nn.Module):
+    def __init__(self, fea, res_ln=False):
+        super(FeedForward, self).__init__()
+        self.res_ln = res_ln
+        self.L = len(fea) - 1
+        self.linear = nn.ModuleList([nn.Linear(fea[i], fea[i + 1]) for i in range(self.L)])
+        self.ln = nn.LayerNorm(fea[self.L], elementwise_affine=False)
+
+    def forward(self, inputs):
+        x = inputs
+        for i in range(self.L):
+            x = self.linear[i](x)
+            if i != self.L - 1:
+                x = F.relu(x)
+        if self.res_ln:
+            x += inputs
+            x = self.ln(x)
+        return x
+
+
+# class TEmbedding(nn.Module):
+#     def __init__(self, input_dim, D, num_nodes, bn_decay) -> None:
+#         super(TEmbedding, self).__init__()
+#         self.FC = FC(input_dims=[input_dim, D, D], units=[D, D, D],
+#                      activations=[F.relu, F.relu, F.sigmoid],
+#                      bn_decay=bn_decay)
+#
+#     def forward(self, X, SE, T, num_vertex, num_his):
+#         dayofweek = torch.empty(X.shape[0], X.shape[1], 7)
+#         timeofday = torch.empty(X.shape[0], X.shape[1], T)
+#         for i in range(X.shape[0]):
+#             dayofweek[i] = F.one_hot(X[..., 0][i].to(torch.int64) % 7, 7)
+#         for j in range(X.shape[0]):
+#             timeofday[j] = F.one_hot(X[..., 1][j].to(torch.int64) % T, T)
+#         X = torch.cat((timeofday, dayofweek), dim=-1)
+#         X = X.unsqueeze(dim=2)
+#         X = X.to(device)
+#         add_vertex = torch.zeros(1, 1, num_vertex, 1).to(device)
+#         X = X + add_vertex
+#         X = self.FC(X)
+#         X = torch.sin(X)
+#         His = X[:, :num_his]
+#         Pred = X[:, num_his:]
+#         del dayofweek, timeofday, add_vertex, X
+#         return His + F.relu(SE), Pred
+class TEmbedding(nn.Module):
+    def __init__(self, input_dim, D, num_nodes, bn_decay) -> None:
+        super(TEmbedding, self).__init__()
+        self.FC = FC(input_dims=[input_dim, D, D], units=[D, D, D],
+                     activations=[F.relu, F.relu, F.sigmoid],
+                     bn_decay=bn_decay)
+
+    def forward(self, X, SE, T, num_vertex, num_his):
+        dayofweek = torch.empty(X.shape[0], X.shape[1], 7)
+        timeofday = torch.empty(X.shape[0], X.shape[1], T)
+        for i in range(X.shape[0]):
+            dayofweek[i] = F.one_hot(X[..., 0][i].to(torch.int64) % 7, 7)
+        for j in range(X.shape[0]):
+            timeofday[j] = F.one_hot(X[..., 1][j].to(torch.int64) % T, T)
+        X = torch.cat((timeofday, dayofweek), dim=-1)
+        X = X.unsqueeze(dim=2)
+        X = X.to(device)
+        add_vertex = torch.zeros(1, 1, num_vertex, 1).to(device)
+        X = X + add_vertex
+        X = self.FC(X)
+        X = torch.sin(X)
+        His = X[:, :num_his]
+        Pred = X[:, num_his:]
+        del dayofweek, timeofday, add_vertex, X
+
+        # 🆕 修复：SE 只对应预测部分，不对 His 加 SE
+        # SE 形状：(batch, pred_steps, num_nodes, D)
+        # Pred 形状：(batch, pred_steps, num_nodes, D)
+        # 所以应该是 Pred + SE，不是 His + SE
+        # 消融——无SE
+        # return His, Pred
+        return His, Pred + F.relu(SE)  # 改这一行
+
+class SEmbedding(nn.Module):
+    def __init__(self, D):
+        super(SEmbedding, self).__init__()
+        self.LaplacianPE1 = nn.Linear(32, 32)
+        self.Norm1 = nn.LayerNorm(32, elementwise_affine=False)
+        self.act = nn.LeakyReLU()
+        self.LaplacianPE2 = nn.Linear(32, D)
+        self.Norm2 = nn.LayerNorm(D, elementwise_affine=False)
+
+    def forward(self, lpls, batch_size, pred_steps):
+        lap_pos_enc = self.Norm2(self.LaplacianPE2(self.act(self.Norm1(self.LaplacianPE1(lpls)))))
+        tensor_neb = lap_pos_enc.unsqueeze(0).expand(batch_size, -1, -1).unsqueeze(1).repeat(1, pred_steps, 1, 1)
+        return F.sigmoid(tensor_neb)
+
+
+class Trend(nn.Module):
+    def __init__(self):
+        super(Trend, self).__init__()
+
+    def forward(self, X, STEmbedding):
+        return torch.mul(X, STEmbedding)
+
+
+class Seasonal(nn.Module):
+    def __init__(self):
+        super(Seasonal, self).__init__()
+
+    def forward(self, X, Trend):
+        return X - Trend
+
+
+# TCN Module to replace GRU
+class TCNBlock(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size=3, dilation=1, dropout=0.3):
+        super(TCNBlock, self).__init__()
+        self.conv1 = nn.Conv1d(in_channels, out_channels, kernel_size,
+                               padding=(kernel_size - 1) * dilation, dilation=dilation)
+        self.bn1 = nn.BatchNorm1d(out_channels)
+        self.relu1 = nn.ReLU()
+        self.dropout1 = nn.Dropout(dropout)
+
+        self.conv2 = nn.Conv1d(out_channels, out_channels, kernel_size,
+                               padding=(kernel_size - 1) * dilation, dilation=dilation)
+        self.bn2 = nn.BatchNorm1d(out_channels)
+        self.relu2 = nn.ReLU()
+        self.dropout2 = nn.Dropout(dropout)
+
+        self.residual = nn.Conv1d(in_channels, out_channels, 1) if in_channels != out_channels else None
+        self.relu = nn.ReLU()
+
+    def forward(self, x):
         residual = x
-        padding = (self.filter_conv.kernel_size[1] - 1) * self.filter_conv.dilation[1]
-        x_pad = F.pad(x, (padding, 0, 0, 0))                 # 因果: 只 pad 左侧
+        out = self.dropout1(self.relu1(self.bn1(self.conv1(x))))
+        out = self.dropout2(self.relu2(self.bn2(self.conv2(out))))
 
-        h = torch.tanh(self.filter_conv(x_pad)) * torch.sigmoid(self.gate_conv(x_pad))
-        h = self.dropout(h)
+        # Causal convolution: remove future values
+        out = out[:, :, :x.size(2)]
 
-        s = self.skip_conv(h)
-        if skip is not None:
-            skip = skip[:, :, :, -s.size(3):] + s
+        if self.residual is not None:
+            residual = self.residual(residual)
+
+        return self.relu(out + residual)
+
+
+class TCNEncoder(nn.Module):
+    def __init__(self, input_dim, hidden_dim, num_layers=3, kernel_size=3):
+        super(TCNEncoder, self).__init__()
+        layers = []
+        for i in range(num_layers):
+            in_channels = input_dim if i == 0 else hidden_dim
+            dilation = 2 ** i
+            layers.append(TCNBlock(in_channels, hidden_dim, kernel_size, dilation))
+        self.tcn = nn.Sequential(*layers)
+
+    def forward(self, x):
+        # x: [batch, time, nodes, features]
+        batch, time, nodes, features = x.shape
+        x = x.permute(0, 2, 3, 1).reshape(batch * nodes, features, time)
+        x = self.tcn(x)
+        x = x.reshape(batch, nodes, features, time).permute(0, 3, 1, 2)
+        return x
+
+
+# GAT-based Dynamic Graph Module
+class DynamicGATLayer(nn.Module):
+    """多头GAT层 + 层归一化 + 残差连接"""
+
+    def __init__(self, in_channels, hidden_dim, num_nodes, heads=8, dropout=0.3):
+        super(DynamicGATLayer, self).__init__()
+
+        # 使用 hidden_dim 作为核心维度参数
+        self.hidden_dim = hidden_dim
+        self.num_nodes = num_nodes
+
+        # 增加注意力头数量
+        # 确保 hidden_dim 能被 heads 整除
+        assert hidden_dim % heads == 0, f"hidden_dim ({hidden_dim}) must be divisible by heads ({heads})"
+        self.gat = GATConv(in_channels, hidden_dim // heads, heads=heads,
+                           concat=True, dropout=dropout)
+
+        # 可学习的邻接矩阵
+        self.adj_weight = nn.Parameter(torch.randn(num_nodes, num_nodes))
+        nn.init.xavier_uniform_(self.adj_weight)
+
+        # 添加层归一化 - 使用 hidden_dim
+        self.layer_norm = nn.LayerNorm(hidden_dim)
+
+        # 添加残差投影(如果输入输出维度不同)
+        self.residual_proj = nn.Linear(in_channels, hidden_dim) if in_channels != hidden_dim else None
+
+        # 添加dropout
+        self.dropout = nn.Dropout(dropout)
+        self.feature_dropout = nn.Dropout(0.2)
+
+    def forward(self, x, batch_size):
+        batch, time, nodes, features = x.shape
+        x = self.feature_dropout(x)
+        identity = x  # 保存输入用于残差连接
+
+        # 动态邻接矩阵
+        adj = torch.sigmoid(self.adj_weight)
+        adj = (adj > 0.5).float()
+        edge_index, _ = dense_to_sparse(adj)
+        edge_index = edge_index.to(x.device)
+
+        outputs = []
+        for t in range(time):
+            x_t = x[:, t, :, :].reshape(batch * nodes, features)
+
+            # 批处理边索引
+            batch_edge_index = []
+            for b in range(batch):
+                offset = b * nodes
+                batch_edge_index.append(edge_index + offset)
+            batch_edge_index = torch.cat(batch_edge_index, dim=1)
+
+            # GAT处理 - 输出维度为 hidden_dim
+            out = self.gat(x_t, batch_edge_index)
+            out = self.dropout(out)
+            out = out.reshape(batch, nodes, -1)
+            outputs.append(out)
+
+        outputs = torch.stack(outputs, dim=1)
+
+        # 残差连接
+        if self.residual_proj is not None:
+            identity = self.residual_proj(identity.reshape(-1, features)).reshape(batch, time, nodes, -1)
+
+        outputs = outputs + identity
+
+        # 层归一化
+        outputs = self.layer_norm(outputs)
+
+        return outputs
+
+
+
+
+
+class SpatioTemporalAttention(nn.Module):
+    """时空联合注意力机制"""
+
+    def __init__(self, d_model, num_heads=8, dropout=0.3):
+        super(SpatioTemporalAttention, self).__init__()
+
+        # 时间注意力
+        self.temporal_attention = nn.MultiheadAttention(
+            embed_dim=d_model,
+            num_heads=num_heads,
+            dropout=dropout,
+            batch_first=True
+        )
+
+        # 空间注意力
+        self.spatial_attention = nn.MultiheadAttention(
+            embed_dim=d_model,
+            num_heads=num_heads,
+            dropout=dropout,
+            batch_first=True
+        )
+
+        # 层归一化
+        self.norm1 = nn.LayerNorm(d_model)
+        self.norm2 = nn.LayerNorm(d_model)
+
+        # Feedforward
+        self.ffn = nn.Sequential(
+            nn.Linear(d_model, d_model * 4),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_model * 4, d_model),
+            nn.Dropout(dropout)
+        )
+        self.norm3 = nn.LayerNorm(d_model)
+
+    def forward(self, x):
+        # x: [B, T, N, D]
+        B, T, N, D = x.shape
+
+        # 时间注意力：对每个节点，关注不同时间步
+        x_t = x.permute(0, 2, 1, 3).reshape(B * N, T, D)
+        attn_t, _ = self.temporal_attention(x_t, x_t, x_t)
+        attn_t = self.norm1(x_t + attn_t)
+        attn_t = attn_t.reshape(B, N, T, D).permute(0, 2, 1, 3)
+
+        # 空间注意力：对每个时间步，关注不同节点
+        x_s = attn_t.reshape(B * T, N, D)
+        attn_s, _ = self.spatial_attention(x_s, x_s, x_s)
+        attn_s = self.norm2(x_s + attn_s)
+        attn_s = attn_s.reshape(B, T, N, D)
+
+        # Feedforward
+        out = self.ffn(attn_s)
+        out = self.norm3(attn_s + out)
+
+        return out
+
+class PositionalEncoding(nn.Module):
+    def __init__(self, d_model, dropout=0.3, max_len=1000):
+        super(PositionalEncoding, self).__init__()
+        self.dropout = nn.Dropout(p=dropout)
+
+        # Create positional encoding
+        pe = torch.zeros(1, max_len, d_model)  # Shape: [1, max_len, d_model] for batch_first
+        position = torch.arange(0, max_len, dtype=torch.float).unsqueeze(1)
+        div_term = torch.exp(torch.arange(0, d_model, 2).float() *
+                             (-math.log(10000.0) / d_model))
+
+        # Apply sin to even indices
+        pe[0, :, 0::2] = torch.sin(position * div_term)
+        # Apply cos to odd indices
+        if d_model % 2 == 0:
+            pe[0, :, 1::2] = torch.cos(position * div_term)
         else:
-            skip = s
+            pe[0, :, 1::2] = torch.cos(position * div_term[:-1])
 
-        h = self.gconv(h, supports, adp)
-        h = h + residual[:, :, :, -h.size(3):]
-        h = self.bn(h)
-        return h, skip
+        self.register_buffer('pe', pe)
+
+    def forward(self, x):
+        # x shape: [batch_size, seq_len, d_model]
+        seq_len = x.size(1)
+
+        # Add positional encoding only to the sequence dimension
+        x = x + self.pe[:, :seq_len, :]
+        return self.dropout(x)
+
+# Transformer-based Encoder-Decoder
+class STTransformer(nn.Module):
+    def __init__(self, d_model, nhead=8, num_encoder_layers=4, num_decoder_layers=4,
+                 dim_feedforward=None, dropout=0.3, max_len=1000):
+        super(STTransformer, self).__init__()
+
+        if dim_feedforward is None:
+            dim_feedforward = d_model * 4
+
+        # 位置编码
+        # 🆕 使用传入的 max_len 参数，支持动态配置
+        self.pos_encoder = PositionalEncoding(d_model, dropout, max_len=max_len)
+
+        # 增强的编码器层
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=dim_feedforward,
+            dropout=dropout,
+            activation='gelu',  # 使用GELU激活
+            batch_first=True,
+            norm_first=True  # Pre-LN架构，更稳定
+        )
+        self.transformer_encoder = nn.TransformerEncoder(
+            encoder_layer,
+            num_encoder_layers,
+            norm=nn.LayerNorm(d_model)  # 最后的归一化层
+        )
+
+        # 增强的解码器层
+        decoder_layer = nn.TransformerDecoderLayer(
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=dim_feedforward,
+            dropout=dropout,
+            activation='gelu',
+            batch_first=True,
+            norm_first=True
+        )
+        self.transformer_decoder = nn.TransformerDecoder(
+            decoder_layer,
+            num_decoder_layers,
+            norm=nn.LayerNorm(d_model)
+        )
+
+    def forward(self, src, tgt, src_mask=None, tgt_mask=None):
+        src = self.pos_encoder(src)
+        tgt = self.pos_encoder(tgt)
+
+        memory = self.transformer_encoder(src, mask=src_mask)
+        output = self.transformer_decoder(tgt, memory, tgt_mask=tgt_mask)
+
+        return output
 
 
-# ----------------------------------------------------------------------
-# 完整模型
-# ----------------------------------------------------------------------
-class HybridSTGNN(nn.Module):
-    """
-    v3 双图 STGNN。
 
-    兼容旧参数名 (语义重映射):
-        use_phase        -> use_dynamic : 输入驱动动态图开关 (消融 --use_phase 0)
-        use_entropy_gain -> use_gate    : 融合门开关 (消融 --use_entropy_gain 0)
-        gamma_init       -> 融合门全局偏置初值 (旧 phase_gamma; 控制 sigmoid 起点)
-        gain_range       -> (v3 不再使用, 保留入参仅为兼容)
-    """
-    def __init__(self,
-                 num_nodes,
-                 in_dim=1, out_dim=1, horizon=12,
-                 residual_channels=32, dilation_channels=32,
-                 skip_channels=256, end_channels=512,
-                 blocks=4, layers=2, kernel_size=2, K=2, dropout=0.3,
-                 adp_dim=10, dyn_dim=10,
-                 use_phase=True, use_entropy_gain=True,
-                 gamma_init=0.0, gain_range=0.5,
-                 supports=None):
+class MultiScaleModule(nn.Module):
+    def __init__(self, D):
         super().__init__()
-        self.horizon = horizon
-        self.out_dim = out_dim
-        self.use_dynamic = bool(use_phase)
-        self.use_gate = bool(use_entropy_gain)
-        self.supports = supports if supports is not None else []
-        num_supports = len(self.supports)
+        self.conv1x1 = nn.Conv2d(D, D // 2, 1)
+        self.conv3x3 = nn.Conv2d(D, D // 2, 3, padding=1)
+        self.conv5x5 = nn.Conv2d(D, D // 2, 5, padding=2)
+        self.fusion = nn.Conv2d(3 * D // 2, D, 1)
+        self.norm = nn.BatchNorm2d(D)
 
-        self.start_conv = nn.Conv2d(in_dim, residual_channels, kernel_size=(1, 1))
-        self.adj_gen = DualGraphAdj(
-            num_nodes, in_channels=residual_channels,
-            adp_dim=adp_dim, dyn_dim=dyn_dim,
-            use_dynamic=self.use_dynamic, use_gate=self.use_gate,
-            gate_init_logit=gamma_init)
+    def forward(self, x):
+        # x: [B, T, N, D] -> [B, D, T, N]
+        x = x.permute(0, 3, 1, 2)
+        f1 = self.conv1x1(x)
+        f3 = self.conv3x3(x)
+        f5 = self.conv5x5(x)
+        out = torch.cat([f1, f3, f5], dim=1)
+        out = self.fusion(out)
+        out = self.norm(out)
+        return out.permute(0, 2, 3, 1)
 
-        self.st_layers = nn.ModuleList()
-        for b in range(blocks):
-            dilation = 1
-            for l in range(layers):
-                self.st_layers.append(
-                    STLayer(residual_channels, dilation_channels, skip_channels,
-                            num_supports, kernel_size=kernel_size,
-                            dilation=dilation, K=K, use_adaptive=True, dropout=dropout))
-                dilation *= 2
+# Main Model
+class ModifiedSTModel(nn.Module):
+    def __init__(self, args, bn_decay=0.1):
+        super(ModifiedSTModel, self).__init__()
+        data_config = args['Data']
+        training_config = args['Training']
 
-        self.end_conv1 = nn.Conv2d(skip_channels, end_channels, kernel_size=(1, 1))
-        self.end_conv2 = nn.Conv2d(end_channels, horizon * out_dim, kernel_size=(1, 1))
+        L = int(training_config['L'])
+        K = int(training_config['K'])
+        d = int(training_config['d'])
+        self.L = L
+        self.K = K
+        self.d = d
 
-    def forward(self, x, supports=None):
-        x = x.float()
-        x = x.permute(0, 3, 2, 1)                        # (B, C_in, N, T)
+        D = K * d
+        self.D = D
 
-        # 兼容层: 单个 (N,N) Tensor / list / None 都能吃
-        if supports is None:
-            supports = self.supports
-        elif torch.is_tensor(supports):
-            supports = [supports]
-        else:
-            supports = list(supports)
+        self.num_his = int(training_config['num_his'])
+        self.num_pred = int(training_config['num_pred'])
+        self.num_of_vertices = int(data_config['num_of_vertices'])
 
-        x = self.start_conv(x)
-        adp = self.adj_gen(x)                             # (N,N) 或 (B,N,N)
-        skip = None
-        for layer in self.st_layers:
-            x, skip = layer(x, supports, adp, skip)
+        # 🆕 计算动态的最大序列长度（支持任意num_pred）
+        self.max_seq_len = self.num_his + self.num_pred + 10
 
-        h = F.relu(skip)[:, :, :, -1:]
-        h = F.relu(self.end_conv1(h))
-        h = self.end_conv2(h)
-        B, _, N, _ = h.shape
-        h = h.view(B, self.horizon, self.out_dim, N).permute(0, 1, 3, 2)
-        return h
+        time_slice_size = int(data_config['time_slice_size'])
+        self.input_dim = int(1440 / time_slice_size) + 7
+
+        in_channels = int(training_config['in_channels'])
+        out_channels = int(training_config['out_channels'])
+
+        # Input processing
+        self.FC_1 = FC(input_dims=[1, D], units=[D, D],
+                       activations=[F.relu, None], bn_decay=bn_decay)
+
+        # ===== 增强点1: 更多的GAT层=====
+        self.gat_layers = nn.ModuleList([
+            DynamicGATLayer(D, D, self.num_of_vertices, heads=8, dropout=0.3)
+            for _ in range(2)
+        ])
+
+        # Embeddings
+        self.TEmbedding = TEmbedding(self.input_dim, D, self.num_of_vertices, bn_decay)
+        self.SEmbedding = SEmbedding(D)
+
+        # 趋势前自适应融合
+        self.trend_fusion = nn.Sequential(
+            nn.Linear(D * 2,D),
+            nn.GELU(),
+            nn.Dropout(0.2),
+            nn.Linear(D,D * 2),
+            nn.Sigmoid()
+        )
+
+        # Trend and Seasonal components
+        self.Trend = Trend()
+        self.Seasonal = Seasonal()
+        self.FeedForward_for_t = FeedForward([D, D], res_ln=True)
+        self.FeedForward_for_s = FeedForward([D, D], res_ln=True)
+
+        # TCN Encoders
+        self.TCN_Trend = TCNEncoder(D, D, num_layers=3, kernel_size=3)
+        self.TCN_Seasonal = TCNEncoder(D, D, num_layers=3, kernel_size=3)
+
+        # ===== 增强点2: 时空联合注意力 =====
+        self.st_attention = SpatioTemporalAttention(D, num_heads=8, dropout=0.3)
+
+        # ===== 增强点3: 增强的Transformer（更多层，支持动态序列长度）=====
+        self.node_transformer = nn.ModuleList([
+            STTransformer(
+                d_model=D,
+                nhead=4,
+                num_encoder_layers=3,
+                num_decoder_layers=3,
+                dim_feedforward=D * 2,
+                dropout=0.3,
+                max_len=self.max_seq_len  # 🆕 使用动态序列长度
+            ) for _ in range(1)
+        ])
+
+        # ===== 增强点4: 多尺度特征融合 =====
+        self.multi_scale = MultiScaleModule(D)
+
+        # ===== 增强点5: 自适应特征融合 =====
+        # 注意：这里的输入是out_channels*3，不是D*3
+        self.adaptive_fusion = nn.Sequential(
+            nn.Linear(out_channels * 2, D),
+            nn.GELU(),
+            nn.Dropout(0.2),
+            nn.Linear(D, out_channels),
+            nn.Sigmoid()
+        )
+
+        # Output processing
+        self.FC_2 = FC(input_dims=[D, D], units=[D, out_channels],
+                       activations=[F.relu, None], bn_decay=bn_decay)
+
+        self.fusion_alpha = nn.Parameter(torch.tensor(0.5))  # 空间特征权重
+        self.fusion_beta = nn.Parameter(torch.tensor(0.5))  # 时间特征权重
+
+        # 可学习的权重参数
+        self.path_alpha = nn.Parameter(torch.tensor(0.6))
+        self.path_beta = nn.Parameter(torch.tensor(0.4))
+
+    def forward(self, X, TE, lpls, mode, mask=None):
+        batch_size = X.shape[0]
+
+        # Input processing
+        X = self.FC_1(X)
+
+        # 保存原始输入用于残差
+        X_original = X
+
+        # ===== GAT层处理（增强版，4层深度）=====
+        # 消融4——无GAT
+        X_gat = X
+        for i, gat_layer in enumerate(self.gat_layers):
+            X_gat = gat_layer(X_gat, batch_size)
+            # 每2层添加一次残差连接
+            if i % 2 == 1:
+                X_gat = X_gat + X_original
+
+        # 多尺度特征提取
+        X_multi = self.multi_scale(X_gat)
+        # 消融5——无MultiScale
+        # X_multi = X_gat
+
+        # 生成嵌入
+        SE = self.SEmbedding(lpls, batch_size, self.num_pred)
+        his, pred = self.TEmbedding(TE, SE, self.input_dim - 7,
+                                    self.num_of_vertices, self.num_his)
+        # 消融1——无TEmbedding
+        # B = batch_size
+        # his = torch.zeros(
+        #     B, self.num_his, self.num_of_vertices, X_multi.shape[-1],
+        #     device=X.device
+        # )
+        # pred = torch.zeros(
+        #     B, self.num_pred, self.num_of_vertices, X_multi.shape[-1],
+        #     device=X.device
+        # )
+        # 消融2——无SE
+        # SE = torch.zeros(batch_size,self.num_of_vertices, self.num_pred)
+        # his, pred = self.TEmbedding(TE, SE, self.input_dim - 7,
+        #                             self.num_of_vertices, self.num_his)
+        # 消融3——无STE
+        # B, T, N, F = X_multi.shape
+        #
+        # his = X_multi[:, :self.num_his]  # 直接用原特征
+        # pred = X_multi[:, -self.num_pred:]  # 或者复制 his 的尾部
 
 
-if __name__ == "__main__":
-    import sys
-    try:
-        sys.stdout.reconfigure(encoding='utf-8')
-    except Exception:
-        pass
-    torch.manual_seed(0)
-    B, T, N, Cin = 8, 12, 170, 1
-    supports = [torch.softmax(torch.randn(N, N), dim=1)]
+        # 趋势和季节性分解
+        trend = self.Trend(X_multi, his)
+        seasonal = self.Seasonal(X_multi, trend)
 
-    def build(use_phase=1, use_gain=1):
-        return HybridSTGNN(num_nodes=N, in_dim=Cin, out_dim=1, horizon=12,
-                           use_phase=use_phase, use_entropy_gain=use_gain,
-                           gamma_init=0.0, supports=supports)
+        trend = self.FeedForward_for_t(trend)
+        seasonal = self.FeedForward_for_s(seasonal)
 
-    # 1) 完整模型: 形状 / 参数 / 反向
-    model = build()
-    x = torch.randn(B, T, N, Cin)
-    y = model(x)
-    print("版本B v3 输出:", tuple(y.shape),
-          "参数量:", f"{sum(p.numel() for p in model.parameters()):,}")
-    y.pow(2).mean().backward()
-    print("版本B v3 反向传播通过")
+        # TCN编码
+        trend_out = self.TCN_Trend(trend) + trend
+        seasonal_out = self.TCN_Seasonal(seasonal) + seasonal
 
-    # 2) 残差式启动: 初始 adp 应 ≈ adp_static (Wq/Wk 零初始化 => 动态图从静态起步)
-    model.eval()
-    with torch.no_grad():
-        feat = model.start_conv(x.permute(0, 3, 2, 1))
-        adp = model.adj_gen(feat)
-        static = F.softmax(F.relu(model.adj_gen.node_emb1 @ model.adj_gen.node_emb2.t()), dim=1)
-        err = (adp - static.unsqueeze(0)).abs().max().item() if adp.dim() == 3 else 0.0
-        print(f"[残差启动] 初始 max|adp - adp_static| = {err:.2e}  (应接近 0)")
-        print(f"[融合门] gamma={model.adj_gen.gamma.item():.3f} "
-              f"=> 初始门 sigmoid(gamma)={torch.sigmoid(model.adj_gen.gamma).item():.3f}")
+        # 消融7——无TCNEncoder
+        # trend_out = trend
+        # seasonal_out = seasonal
 
-    # 3) 梯度通路: 动态图/门控参数应收到非零梯度 (输入相关路径是活的)
-    #    注: state_proj 在 init 时梯度为 0 是 *预期* 的 —— Wq/Wk 零初始化 =>
-    #    动态分支从 0 起步, 要等 Wq/Wk 长出后 state_proj 才开始收梯度 (见 check 4)。
-    model.train()
-    model.zero_grad()
-    y = model(x)
-    y.pow(2).mean().backward()
-    for n, p in [('Wq', model.adj_gen.Wq.weight), ('Wk', model.adj_gen.Wk.weight),
-                 ('state_proj', model.adj_gen.state_proj.weight),
-                 ('gate_mlp', model.adj_gen.gate_mlp[-1].weight),
-                 ('gamma', model.adj_gen.gamma)]:
-        g = p.grad
-        if g is None:
-            print(f"[梯度] {n}: None"); continue
-        mx = g.abs().max().item()
-        tag = '非零' if mx > 0 else ('零(预期, 待Wq/Wk长出)' if n == 'state_proj' else '零(异常)')
-        print(f"[梯度] {n}: {tag} max={mx:.2e}")
+        # 组合趋势和季节性
+        path1 = trend_out + seasonal_out
+        # 消融8——无Decomposition
+        # path1 = X_multi
 
-    # 4) 训练几步后: Wq/Wk 从 0 长出 => 动态图变为输入相关, state_proj 开始收梯度
-    opt = torch.optim.Adam(model.parameters(), lr=1e-2)
-    target = torch.randn(B, 12, N, 1)
-    for _ in range(8):
-        opt.zero_grad()
-        loss = ((model(x) - target) ** 2).mean()
-        loss.backward(); opt.step()
-    model.zero_grad()
-    model(x).pow(2).mean().backward()
-    sp_grad = model.adj_gen.state_proj.weight.grad
-    model.eval()
-    with torch.no_grad():
-        a1 = model.adj_gen(model.start_conv(x.permute(0, 3, 2, 1)))
-        a2 = model.adj_gen(model.start_conv((x * 3.0 + 1.0).permute(0, 3, 2, 1)))
-        diff = (a1 - a2).abs().max().item()
-    sp_tag = '非零(已激活)' if (sp_grad is not None and sp_grad.abs().max().item() > 0) else '仍零(异常)'
-    print(f"[训练后] Wq max|w|={model.adj_gen.Wq.weight.abs().max().item():.2e}  "
-          f"两输入 max|adp1-adp2|={diff:.2e}  (应 > 初始0 => 输入相关已激活)")
-    print(f"[训练后] state_proj 梯度: {sp_tag}")
+        # ===== 时空注意力增强 =====
+        path2 = self.st_attention(path1)
 
-    # 5) 消融开关: use_phase=0 应返回 (N,N); use_entropy_gain=0 仍 (B,N,N)
-    m_noDyn = build(use_phase=0, use_gain=1)
-    m_noGate = build(use_phase=1, use_gain=0)
-    with torch.no_grad():
-        ad_noDyn = m_noDyn.adj_gen(m_noDyn.start_conv(x.permute(0, 3, 2, 1)))
-        ad_noGate = m_noGate.adj_gen(m_noGate.start_conv(x.permute(0, 3, 2, 1)))
-        print(f"[消融] noDynamic adp 形状 {tuple(ad_noDyn.shape)} (应 (N,N)=(170,170))")
-        print(f"[消融] noGate     adp 形状 {tuple(ad_noGate.shape)} (应 (B,N,N)=(8,170,170))")
-    print("\n版本B v3 自检完成")
+
+        # ===== 使用可学习权重融合三条路径 =====
+        # 归一化权重
+        weights_sum = torch.abs(self.path_alpha) + torch.abs(self.path_beta)
+        w1 = torch.abs(self.path_alpha) / weights_sum
+        w2 = torch.abs(self.path_beta) / weights_sum
+
+        encoder_output = w1 * path1 + w2 * path2
+        # 消融6——无AdaptiveFusion
+        # encoder_output = path1
+
+        # ===== Transformer编码-解码（增强版）=====
+        B, T, N, F = encoder_output.shape
+        encoder_input = encoder_output.permute(0, 2, 1, 3).reshape(B * N, T, F)
+        decoder_input = pred.permute(0, 2, 1, 3).reshape(B * N, self.num_pred, F)
+
+        transformer_output = self.node_transformer[0](
+            src=encoder_input,
+            tgt=decoder_input,
+            src_mask=None,
+            tgt_mask=None
+        )
+
+        result = transformer_output.reshape(B, N, self.num_pred, F).permute(0, 2, 1, 3)
+
+        # ===== 自适应加权融合 =====
+        # 方案1：直接FC_2输出（推荐，计算效率高）
+        final_output = self.FC_2(result)
+
+        return final_output
+
+def make_model(config, bn_decay=0.1):
+    """创建增强版模型"""
+    model = ModifiedSTModel(config, bn_decay=bn_decay)
+    for p in model.parameters():
+        if p.dim() > 1:
+            nn.init.xavier_uniform_(p)
+    return model
