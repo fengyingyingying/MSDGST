@@ -1,47 +1,61 @@
-# Traffic Forecasting and Route Planning
+# MSDGST
 
-This repository contains a PyTorch implementation of `HybridSTGNN`, a spatio-temporal graph neural network for multi-step traffic forecasting, with an AHP-based route planning module.
+**MSDGST: Graph Attention Transformers and Temporal Convolutional Networks for Spatio-Temporal Forecasting**
+
+## Overview
+
+MSDGST is a PyTorch-based framework for spatio-temporal forecasting. It combines graph attention, multi-scale convolutions, temporal convolutional networks (TCNs), and a Transformer encoder–decoder.
+
+The main components are:
+
+- Multi-head graph attention with fixed candidate graph connectivity.
+- Multi-scale feature extraction using 1×1, 3×3, and 5×5 convolutions.
+- Temporal embedding-guided complementary feature decomposition and independent dual-branch TCNs.
+- Temporal and spatial self-attention with globally learnable fusion weights.
+- Non-autoregressive multi-step forecasting using future spatio-temporal embeddings.
 
 ## Repository Structure
 
-- `model.py`: Model architecture, including static and dynamic adaptive graphs, gated graph fusion, diffusion graph convolution, and gated temporal convolution.
-- `train.py`: Data preprocessing, joint training, validation, testing, and route planning evaluation.
-- `data/`: Traffic datasets and road network files.
+| File / directory | Description |
+| --- | --- |
+| `new_model.py` | MSDGST model implementation (`ModifiedSTModel`). |
+| `new_train.py` | Training, validation, and evaluation. |
+| `utils.py` | Required graph preprocessing and evaluation utilities. |
+| `conf/` | Required dataset-specific configuration files. |
+| `data/` | Dataset and graph files. |
 
 ## Installation
 
-Install the required packages in a Python environment:
+Install PyTorch for your Python and CUDA environment, followed by the other dependencies:
 
 ```bash
-pip install numpy torch
+pip install numpy pandas torch-geometric
 ```
 
-A CUDA-enabled PyTorch installation is recommended for GPU training.
+See the [PyTorch installation guide](https://pytorch.org/get-started/locally/) for the appropriate PyTorch build. Additional dependencies may be required by `utils.py`.
 
 ## Data Preparation
 
-Prepare a traffic data file (`.npz`, shape `[T, N, C]`, with key `data`), an adjacency matrix (`.npy`, shape `[N, N]`), and a road distance CSV (`from,to,distance`). All files must use the same node ordering. The default prediction channels are traffic flow (0) and speed (2).
+The training script expects a preprocessed `.npz` file containing `train_x`, `trainTE`, `train_target`, `val_x`, `valTE`, `val_target`, `test_x`, `testTE`, and `test_target`.
 
-The script uses a chronological 60%/20%/20% train/validation/test split and training-set normalization. Missing values are forward-filled within each partition using training-set fallback statistics.
+The model uses single-channel input of shape `(samples, historical_steps, nodes, 1)`. Temporal attributes contain day-of-week and time-of-day indices for both historical and future steps. The graph file is used to construct spatial spectral features. Set the dataset paths, node count, sampling interval, and training settings in the corresponding `.conf` file.
 
 ## Training and Evaluation
 
-Example for PEMS04 (307 nodes; adjust file paths to your dataset):
+After supplying `utils.py`, the original dataset-specific configuration files, and the required data, run:
 
 ```bash
-python train.py --data data/PEMS04/PEMS04.npz \
-    --adj data/PEMS04/adj_PEMS04.npy \
-    --dist data/PEMS04/distance.csv \
-    --model B --num_nodes 2405 \
-    --in_len 12 --horizon 12 --pred_channels 0 2 \
-    --batch 64 --lr 0.002 --epochs 120 \
-    --save_dir runs/PEMS04
+python new_train.py --config conf/PEMS04.conf
 ```
 
-The script reports MAE, RMSE, MAPE, and route planning metrics. Training logs, evaluation results, model weights, and experiment configurations are saved in the specified output directory.
+Replace `conf/PEMS04.conf` with the actual configuration file for your dataset. Keep the original filenames because `new_train.py` imports `new_model.py`.
 
-## Reproducibility Notes
+The training script uses L1 loss, AdamW, mixed-precision training, a StepLR scheduler, and early stopping. Evaluation reports MAE, RMSE, and MAPE, including metrics for individual prediction steps and their averages.
 
-The example uses the current script's configuration (joint v4 protocol); it does not establish reproduction of published results. Road attributes inferred from traffic statistics are proxies, not measured GIS attributes.
+## Results
 
-Before running, ensure the source-file hash entry in `train.py` refers to `model.py`, rather than the legacy filename `model_B_hybrid.py`.
+The script saves the best model checkpoint, `training_history.csv`, `training_summary.csv`, and dataset-specific prediction `.npz` files. Before running on another machine, update the output directory (`save_dir`) in `new_train.py` to a writable local path.
+
+## Reproducibility
+
+Use the original dataset preprocessing, graph utilities, configuration files, and experimental environment to reproduce the reported experiments. The two model and training scripts alone are not a complete runnable package.
